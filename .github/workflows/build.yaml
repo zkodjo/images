@@ -1,0 +1,165 @@
+name: build
+on:
+  # Start only when a file in an image folder changes. Root files and .github do not count.
+  push:
+    branches: [main]
+    paths:
+      - "*/**"
+      - "!.github/**"
+  pull_request:
+    paths:
+      - "*/**"
+      - "!.github/**"
+  schedule:
+    # Daily, to get new OS package fixes. The time is UTC.
+    - cron: "23 10 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  OWNER: zkodjo
+  # Push plain images, without an extra attestation manifest.
+  BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      # To push to ghcr.io. Pull requests from forks get a read-only token.
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - pangolin
+          - gerbil
+          - traefik
+          - geoipupdate
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The next step compares commits, so it needs the history.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Pushes and pull requests build only the images they change.
+      # Daily and manual runs build all images. If in doubt, build.
+      # Do not add build.yaml to the diff: a pull request compares its whole branch, so one
+      # edit here would rebuild every image on each later commit.
+      - name: Check if this image changed
+        id: changed
+        env:
+          IMG: ${{ matrix.image }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          build=true
+          case "$EVENT" in
+            push|pull_request)
+              if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+                echo "The base commit is not available. Build."
+              elif ! from=$(git merge-base "$BASE" HEAD); then
+                echo "There is no common commit. Build."
+              else
+                rc=0
+                git diff --quiet "$from" HEAD -- "$IMG/" || rc=$?
+                # 0: no change. 1: changed. Other: error, so build.
+                if [ "$rc" -eq 0 ]; then build=false; fi
+              fi
+              ;;
+          esac
+          echo "build $IMG: $build"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      - name: Read upstream image
+        if: steps.changed.outputs.build == 'true'
+        id: meta
+        env:
+          IMG: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          from=$(awk 'toupper($1)=="FROM"{print $2; exit}' "$IMG/Dockerfile")
+          # Drop a pinned digest, then take the tag after the last colon.
+          base=${from%@*}
+          tag=${base##*:}
+          {
+            echo "from=$from"
+            echo "tag=$tag"
+            echo "ref=$REGISTRY/$OWNER/$IMG"
+            echo "date=$(date -u +%Y%m%d)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        if: steps.changed.outputs.build == 'true'
+        env:
+          IMG: ${{ matrix.image }}
+          REF: ${{ steps.meta.outputs.ref }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DATE: ${{ steps.meta.outputs.date }}
+          # Replaces the label from upstream, so ghcr.io links the package to this repo.
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # --no-cache: a cached upgrade layer would miss new OS packages.
+          # Registries rate-limit now and then. Try three times.
+          for i in 1 2 3; do
+            docker build --pull --no-cache \
+              --label "org.opencontainers.image.source=$SOURCE" \
+              -t "$REF:$TAG" -t "$REF:$TAG-$DATE" "$IMG" && exit 0
+            echo "Build failed (try $i). Waiting before the next try."
+            sleep $((i * 30))
+          done
+          exit 1
+
+      - name: Check that the image user did not change
+        if: steps.changed.outputs.build == 'true'
+        env:
+          FROM: ${{ steps.meta.outputs.from }}
+          REF: ${{ steps.meta.outputs.ref }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # BuildKit keeps the base image in its cache, not in the image store. Pull it to read its user.
+          for i in 1 2 3; do docker pull -q "$FROM" > /dev/null && break; sleep $((i * 30)); done
+          norm() { case "$1" in ""|0|0:0|root|root:root) echo root ;; *) echo "$1" ;; esac; }
+          up=$(norm "$(docker image inspect -f '{{.Config.User}}' "$FROM")")
+          new=$(norm "$(docker image inspect -f '{{.Config.User}}' "$REF:$TAG")")
+          echo "upstream user: $up, built user: $new"
+          if [ "$up" != "$new" ]; then
+            echo "The image user changed. Add a USER line to the Dockerfile."
+            exit 1
+          fi
+
+      - name: Install Trivy
+        if: steps.changed.outputs.build == 'true'
+        uses: ./.github/actions/install-trivy
+
+      - name: Scan the built image (report only)
+        if: steps.changed.outputs.build == 'true'
+        env:
+          REF: ${{ steps.meta.outputs.ref }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          trivy image --image-src docker \
+            --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 0 "$REF:$TAG"
+
+      - name: Push
+        if: steps.changed.outputs.build == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ steps.meta.outputs.ref }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DATE: ${{ steps.meta.outputs.date }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login "$REGISTRY" -u "$OWNER" --password-stdin
+          docker push "$REF:$TAG"
+          docker push "$REF:$TAG-$DATE"
+          docker logout "$REGISTRY"

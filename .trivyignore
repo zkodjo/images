@@ -1,0 +1,3 @@
+# One CVE ID on each line. Add a comment that tells why it is ignored.
+# Example:
+# CVE-2024-00000  # not reachable: the package is only used at build time

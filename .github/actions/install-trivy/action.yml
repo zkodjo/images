@@ -1,0 +1,27 @@
+name: install-trivy
+description: Install a pinned Trivy release and check its checksum.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        # renovate: datasource=github-releases depName=aquasecurity/trivy
+        TRIVY_VERSION: v0.77.0
+      run: |
+        set -euo pipefail
+        v=${TRIVY_VERSION#v}
+        case "$v" in
+          0.69.4|0.69.5|0.69.6) echo "Trivy $v is a compromised release. Use another version."; exit 1 ;;
+        esac
+        tmp=$(mktemp -d)
+        cd "$tmp"
+        base="https://github.com/aquasecurity/trivy/releases/download/v${v}"
+        tgz="trivy_${v}_Linux-64bit.tar.gz"
+        curl -sSfL --retry 3 -O "$base/$tgz"
+        curl -sSfL --retry 3 -O "$base/trivy_${v}_checksums.txt"
+        grep " ${tgz}$" "trivy_${v}_checksums.txt" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/trivy-bin"
+        tar -xzf "$tgz" -C "$RUNNER_TEMP/trivy-bin" trivy
+        rm -rf "$tmp"
+        echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/trivy-bin/trivy" --version
